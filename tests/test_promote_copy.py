@@ -285,7 +285,7 @@ class TransactionTests(unittest.TestCase):
                     values[4] = 0
                     return os.stat_result(values)
                 return result
-            with patch.object(m, 'WORKSPACE', Path(tmp)), patch.object(m, 'Paths', return_value=tx.paths), patch.object(m, 'Promotion', return_value=tx), patch.object(m.os, 'stat', side_effect=root_journal_stat), patch.object(m, 'validate_process'):
+            with patch.object(m, 'WORKSPACE', Path(tmp)), patch.object(m, 'Paths', return_value=tx.paths), patch.object(m, 'Promotion', return_value=tx), patch.object(m.os, 'stat', side_effect=root_journal_stat), patch.object(m, 'validate_process'), patch.object(m.pwd, 'getpwnam', return_value=tx.account):
                 m.recover(tx.directory)
                 count = events.count(('restart-copy',))
                 m.recover(tx.directory)
@@ -391,6 +391,9 @@ class GatewayPromotionTests(unittest.TestCase):
         m = load()
         from unittest.mock import patch
         import io
+        import os
+        import pwd
+        account = pwd.getpwuid(os.getuid())
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
             m.main(['--source', '/unused', '--copy', '/unused-copy', '--pid', '42', '--gateway-key', '/unused-key'])
         self.assertEqual(error.exception.code, 2)
@@ -401,7 +404,7 @@ class GatewayPromotionTests(unittest.TestCase):
             key.chmod(0o600)
             pins.write_text('206.245.166.242 ssh-ed25519 Zml4dHVyZQ==\n')
             pins.chmod(0o600)
-            with patch.object(m, 'WORKSPACE', root), patch.object(m.subprocess, 'run') as run:
+            with patch.object(m, 'WORKSPACE', root), patch.object(m.subprocess, 'run') as run, patch.object(m.pwd, 'getpwnam', return_value=account):
                 m.validate_gateway_inputs(key, pins, root/'source', root/'copy')
                 run.assert_called_once()
                 pins.write_text('* ssh-ed25519 Zml4dHVyZQ==\n')
