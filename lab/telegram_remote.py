@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -23,7 +24,7 @@ Description=Mobocloud Telegram relay
 After=network-online.target
 Wants=network-online.target
 [Service]
-ExecStart=/usr/bin/python3 /opt/mobocloud-telegram/bridge.py serve
+ExecStart=/opt/mobocloud-telegram/venv-crypto-50.0.0/bin/python /opt/mobocloud-telegram/bridge.py serve
 LoadCredential=relay.json:/etc/mobocloud-telegram/relay.json
 DynamicUser=yes
 StateDirectory=mobocloud-telegram
@@ -68,6 +69,64 @@ def managed_directory(path, mode):
         raise SetupError("relay_remote_directory_conflict")
 
 
+CRYPTO_VERSION = "50.0.0"
+RUNTIME_PROBE = (
+    "import cryptography; from cryptography.fernet import Fernet; "
+    "assert cryptography.__version__ == '" + CRYPTO_VERSION + "'; "
+    "f=Fernet(Fernet.generate_key()); assert f.decrypt(f.encrypt(b'probe')) == b'probe'"
+)
+
+
+def ensure_runtime():
+    """Build an isolated dependency before touching any working service files.
+
+    Never upgrade the active venv in place. A versioned runtime may be reused
+    only after verification; a failed build leaves the previous service alone.
+    """
+    managed_directory(APP.parent, 0o755)
+    target = APP.parent / ("venv-crypto-" + CRYPTO_VERSION)
+    python = target / "bin" / "python"
+
+    def run(args, timeout=120):
+        return subprocess.run(args, check=True, timeout=timeout,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    if target.exists() or target.is_symlink():
+        managed_directory(target, 0o755)
+        try:
+            run([str(python), "-c", RUNTIME_PROBE], timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            raise SetupError("relay_crypto_runtime_invalid") from None
+        return python
+    staged = Path(tempfile.mkdtemp(prefix=".crypto-build-", dir=APP.parent))
+    previous_mask = os.umask(0o022)
+    try:
+        staged.chmod(0o755)
+        try:
+            run(["/usr/bin/python3", "-m", "venv", "--copies", str(staged)])
+        except subprocess.CalledProcessError:
+            # Debian/Ubuntu minimal hosts omit ensurepip; install only this
+            # specific prerequisite. No web server/service reconfiguration.
+            run(["/usr/bin/apt-get", "update"], timeout=180)
+            run(["/usr/bin/apt-get", "install", "-y", "--no-install-recommends", "python3-venv"], timeout=180)
+            shutil.rmtree(staged)
+            staged.mkdir(mode=0o755)
+            run(["/usr/bin/python3", "-m", "venv", "--copies", str(staged)])
+        executable = str(staged / "bin" / "python")
+        run([executable, "-m", "pip", "install", "--disable-pip-version-check",
+             "--only-binary=:all:", "cryptography==" + CRYPTO_VERSION], timeout=180)
+        run([executable, "-c", RUNTIME_PROBE], timeout=20)
+        os.rename(staged, target)
+        run([str(python), "-c", RUNTIME_PROBE], timeout=20)
+        return python
+    except (OSError, subprocess.SubprocessError):
+        raise SetupError("relay_crypto_runtime_unavailable") from None
+    finally:
+        os.umask(previous_mask)
+        if staged.exists():
+            shutil.rmtree(staged)
+
+
 def install(data):
     if os.geteuid() != 0:
         raise SetupError("relay_remote_permissions")
@@ -92,6 +151,7 @@ def install(data):
         raise SetupError("relay_telegram_chat") from None
     if chat.get("type") != "private" or chat.get("id") != config["chat"]:
         raise SetupError("relay_telegram_chat")
+    runtime = ensure_runtime()
 
     try:
         account = pwd.getpwnam(ACCOUNT)
@@ -113,7 +173,7 @@ def install(data):
         APP: (source.encode(), 0o644),
         CONFIG: (json.dumps(config).encode(), 0o600),
         UNIT: (UNIT_TEXT.encode(), 0o644),
-        auth: (f'restrict,command="/usr/bin/python3 {APP} client {port}" {transport_key}\n'.encode(), 0o644),
+        auth: (f'restrict,command="{runtime} {APP} client {port}" {transport_key}\n'.encode(), 0o644),
     }
     if any(path.is_symlink() or (path.exists() and not path.is_file()) for path in files):
         raise SetupError("relay_remote_directory_conflict")

@@ -12,6 +12,7 @@ from .store import amount
 from .subscription import download,validate_url
 from .uplink import interfaces,require_link
 from .runner import Failure
+from .result_api import decode_alternate_tests
 
 
 ACTIVE_JOBS = "('queued','running','cancelling')"
@@ -209,10 +210,13 @@ def routes(api,store):
                     json_extract(s.result,'$.upload.mbps') upload_mbps,
                     json_extract(s.result,'$.upload.error') upload_error,
                     json_extract(s.result,'$.upload.sample_ok') upload_sample_ok,
-                    json_extract(s.result,'$.upload.sample_total') upload_sample_total
+                    json_extract(s.result,'$.upload.sample_total') upload_sample_total,
+                    json_extract(s.result,'$.alternate_tests') alternate_tests
                     from feed_jobs f join jobs j on j.id=f.job left join samples s on s.job=j.id
                     where f.round between ? and ? order by j.id""",(min(by_id),max(by_id))):
-                    by_id[row["round"]]["results"].append(dict(row))
+                    item = dict(row)
+                    item["alternate_tests"] = decode_alternate_tests(item.get("alternate_tests"))
+                    by_id[row["round"]]["results"].append(item)
                 for row in db.execute("""
                     select f.round,f.label,'skipped' state,r.created at,f.error,null ok,null mbps
                     from feed_skips f join feed_rounds r on r.id=f.round

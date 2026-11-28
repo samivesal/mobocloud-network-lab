@@ -185,6 +185,7 @@ class RoundTests(unittest.IsolatedAsyncioTestCase):
                         Failure("timeout"),
                         *[Failure("fixture_upload_failure") for _ in range(3)],
                         Failure("fixture_exit_failure"),
+                        *[Failure("alternate_fixture_failure") for _ in range(18)],
                     ]) as probe, patch.dict(os.environ, LAB_IP_URL="https://example.org/ip",
                                               LAB_IP_FALLBACK_URL=""):
                 worker.test(job)
@@ -203,9 +204,16 @@ class RoundTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(up.args, ("https://speed.cloudflare.com/__up", None, "upload", 200000, 65536))
             self.assertEqual((ping.kwargs["timeout"], down.kwargs["timeout"], up.kwargs["timeout"]), (30, 60, 60))
             self.assertEqual(down.kwargs["connect_timeout"], 20)
-            failed, succeeded = (batch["results"][0] for batch in endpoints["rounds"]()["rounds"])
+            round_results = [batch["results"][0] for batch in endpoints["rounds"]()["rounds"]]
+            failed, succeeded = round_results
             self.assertEqual((succeeded["ping_ms"], succeeded["mbps"], succeeded["upload_mbps"]), (23.5, 12.5, 6.5))
             self.assertEqual(succeeded["ping_method"], "https_response")
+            alternate_results = [item for item in round_results if item["alternate_tests"]]
+            self.assertEqual(len(alternate_results), 1)
+            self.assertEqual([item["id"] for item in alternate_results[0]["alternate_tests"]],
+                             ["librespeed_amsterdam", "librespeed_chicago"])
+            self.assertEqual([item["download_error"] for item in alternate_results[0]["alternate_tests"]],
+                             ["alternate_fixture_failure", "alternate_fixture_failure"])
             self.assertEqual((failed["ping_ms"], failed["ping_error"], failed["mbps"],
                               failed["upload_mbps"], failed["upload_error"]),
                              (None, "fixture_ping_failure", 12, None, "fixture_upload_failure"))

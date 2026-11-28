@@ -14,7 +14,7 @@ manage() {
     (cd "$release" && LAB_KEY_DIR=/etc/mobohub-network-lab/keys .venv/bin/python "$@")
 }
 
-address() {
+local_address() {
     port=
     if [ -r "$settings" ]; then
         port=$(sed -nE "s/^[[:space:]]*LAB_PORT[[:space:]]*=[[:space:]]*['\"]?([0-9]{1,5})['\"]?[[:space:]]*$/\1/p" "$settings" | tail -n 1)
@@ -22,12 +22,30 @@ address() {
     printf 'http://127.0.0.1:%s\n' "${port:-8765}"
 }
 
+address() {
+    python3 - /etc/mobohub-network-lab/remote-status.json <<'PY'
+import ipaddress, json, sys
+from urllib.parse import urlsplit
+try:
+    state = json.load(open(sys.argv[1]))
+    url = state.get('remote_url', '')
+    parsed = urlsplit(url)
+    ipaddress.IPv4Address(parsed.hostname)
+    if parsed.scheme == 'https' and state.get('mode') == 'SECURE_REMOTE':
+        print('Configured HTTPS: ' + url)
+        print('External reachability: NOT VERIFIED (configured link, not an external connectivity test).')
+except (OSError, ValueError, TypeError):
+    pass
+PY
+    printf 'Local: %s\n' "$(local_address)"
+}
+
 action() {
     case "$1" in
         status) systemctl --no-pager status "$service" ;;
         address) address ;;
         health)
-            curl -q --fail --silent --noproxy '*' --max-time 2 "$(address)/health" |
+            curl -q --fail --silent --noproxy '*' --max-time 2 "$(local_address)/health" |
                 python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)["worker_alive"] else 1)'
             ;;
         logs) journalctl --no-pager -u "$service" -n 60 ;;
@@ -54,12 +72,14 @@ action() {
                 LAB_DATA=/var/lib/mobohub-network-lab LAB_KEY_DIR=/etc/mobohub-network-lab/keys \
                 .venv/bin/python -m lab.telegram_agent)
             ;;
-        *) printf '%s\n' 'Usage: mobocloud [status|address|health|logs|restart|settings|reset-password|telegram]' >&2; return 2 ;;
+        public-ip) shift; manage -m lab.public_ip "$@" ;;
+        remote) shift; [ "$#" -gt 0 ] || set -- menu; manage -m lab.remote_access "$@" ;;
+        *) printf '%s\n' 'Usage: mobocloud [status|address|health|logs|restart|settings|reset-password|telegram|public-ip|remote]' >&2; return 2 ;;
     esac
 }
 
 if [ "$#" -gt 0 ]; then
-    action "$1"
+    action "$@"
     exit
 fi
 

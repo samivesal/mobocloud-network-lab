@@ -2,6 +2,13 @@
 set -eu
 umask 077
 
+case "${1-}" in
+    --help|-h) echo 'Usage: install.sh [--public-ip-setup] (optional interactive postinstall HTTPS wizard)'; exit 0 ;;
+    --public-ip-setup) [ "$#" -eq 1 ] || exit 2 ;;
+    "") ;;
+    *) echo 'Usage: install.sh [--public-ip-setup]' >&2; exit 2 ;;
+esac
+
 . /etc/os-release
 [ "${ID:-}:${VERSION_ID:-}" = debian:13 ] || {
     echo 'Mobocloud requires Debian 13.' >&2
@@ -24,7 +31,7 @@ fi
 mkdir "$work/source"
 tar -xzf "$work/source.tgz" --strip-components=1 -C "$work/source"
 if [ "$(id -u)" -eq 0 ]; then
-    "$work/source/deployment/install" --start
+    "$work/source/deployment/install" --start "$@"
 else
-    sudo "$work/source/deployment/install" --start
+    sudo "$work/source/deployment/install" --start "$@"
 fi

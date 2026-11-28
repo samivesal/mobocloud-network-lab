@@ -7,7 +7,7 @@ import threading
 import time
 
 import httpx
-from . import cloudflare
+from . import cloudflare, multidestination
 from .events import emit
 from .runner import Failure, pinned, probe, proxy
 from .store import amount, speed_reservation
@@ -99,6 +99,8 @@ class Worker:
                             total_ms=None,rx=0,tx=0,**ping)
             elif cloudflare_test:
                 result=cloudflare.benchmark(measure,port,size,amount("upload"),cancelled)
+                result=multidestination.attach_alternate_tests(
+                    result,measure,port,size,amount("upload"),cancelled)
             elif subscription:
                 target=os.environ["LAB_DOWNLOAD_URL"]
                 ping=measure(url,port,cancelled=cancelled)

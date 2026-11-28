@@ -7,6 +7,7 @@ const wholeNumber = new Intl.NumberFormat("fa-IR", {maximumFractionDigits: 0});
 const decimal = new Intl.NumberFormat("fa-IR", {maximumFractionDigits: 2});
 const uploadSpeed = {format: value => value > 0 && value < 1 ? "<" + wholeNumber.format(1) : wholeNumber.format(value)};
 const date = new Intl.DateTimeFormat("fa-IR", {
+  calendar: "persian", timeZone: "Asia/Tehran",
   dateStyle: "medium", timeStyle: "long"
 });
 const escape = value => String(value ?? "").replace(/[&<>"']/g, char =>
@@ -152,7 +153,7 @@ function drawFeeds(data) {
     const batch = feed.progress;
     const scheduled = feed.enabled || feed.ping_hours > 0;
     const status = feed.busy ? "در حال تست" : scheduled ? "فعال" : "متوقف";
-    const periods = [...new Set([12, 24, feed.hours])].sort((a, b) => a - b);
+    const periods = [...new Set([3, 6, 12, 24, feed.hours])].sort((a, b) => a - b);
     const progress = feed.busy ? (batch?.total
       ? `<div class="progress">${number.format(batch.done)} از ${number.format(batch.total)} کانفیگ تست شد
            <progress max="${batch.total}" value="${batch.done}" aria-label="پیشرفت تست"></progress></div>`
@@ -187,6 +188,21 @@ function resultRow(result, pingOnly) {
     ${total == null ? "" : `<span class="muted metric-samples">${number.format(samples)} از ${number.format(total)} موفق</span>`}
     ${error ? `<span class="error metric-error">${escape(errorText(error))}</span>` : ""}
   </div>`;
+  const alternateTests = Array.isArray(result.alternate_tests) ? result.alternate_tests : [];
+  const alternateMarkup = alternateTests.length ? `<details class="alternate-tests">
+    <summary>${number.format(alternateTests.length)} مقصد دیگر</summary>
+    ${alternateTests.map(test => `<div class="result alternative-result">
+      <div class="result-name"><bdi>${escape(test.name)}</bdi></div>
+      <div class="metrics">
+        ${metric("پینگ", test.ping_ms, "ms", test.ping_error,
+          test.ping_samples_ok, test.ping_samples_total, wholeNumber)}
+        ${metric("دانلود", test.download_mbps, "Mbps", test.download_error,
+          test.download_samples_ok, test.download_samples_total)}
+        ${metric("آپلود", test.upload_mbps, "Mbps", test.upload_error,
+          test.upload_samples_ok, test.upload_samples_total, uploadSpeed)}
+      </div>
+    </div>`).join("")}
+  </details>` : "";
   const tunnelResponded = result.state === "done" &&
     (result.ping_ms != null || result.ok || result.upload_ok);
   return `<div class="result">
@@ -203,6 +219,7 @@ function resultRow(result, pingOnly) {
       ${metric("آپلود", result.upload_mbps, "Mbps", result.upload_error,
         result.upload_sample_ok, result.upload_sample_total, uploadSpeed)}`}
     </div>
+    ${alternateMarkup}
     ${pending || (!result.ok && result.state !== "done") ?
       `<span class="result-status ${pending ? "muted" : "error"}">${escape(status)}</span>` : ""}
   </div>`;
@@ -364,6 +381,50 @@ function bindDashboard() {
   });
   bindHistory();
   bindTelegram();
+  bindRemoteAccess();
+}
+
+function bindRemoteAccess() {
+  const panel = document.querySelector("#remote-panel");
+  const list = document.querySelector("#remote-details");
+  const diagnostic = document.querySelector("#remote-diagnostic");
+  const refresh = document.querySelector("#remote-refresh");
+  async function load() {
+    refresh.disabled = true;
+    try {
+      const info = await api("remote-access");
+      const modes = {LOCAL: "محلی", SSH_ONLY: "تونل SSH", SECURE_REMOTE: "HTTPS از راه دور"};
+      const fields = [
+        ["حالت دسترسی", modes[info.mode]],
+        ["آدرس محلی", info.local_url],
+        ["سرویس پنل", info.worker_alive ? "فعال" : "نیاز به بررسی"],
+        ["آی‌پی عمومی", info.public_ip],
+        ["آدرس HTTPS پیکربندی‌شده", info.remote_url],
+        ["پراکسی HTTPS", info.proxy === "local_https_verified" ? "در آخرین بررسی محلی تأیید شد" : "خاموش"],
+        ["گواهی HTTPS", ({acme:"Let’s Encrypt", private_ca:"مرجع خصوصی", imported_public:"مرجع عمومی"})[info.certificate_mode]],
+        ["انقضای گواهی", info.certificate_expires ? date.format(new Date(info.certificate_expires)) : null]
+      ];
+      list.replaceChildren();
+      for (const [name, value] of fields) {
+        if (!value) continue;
+        const title = document.createElement("dt");
+        const item = document.createElement("dd");
+        title.textContent = name;
+        item.textContent = value;
+        item.dir = "auto";
+        list.append(title, item);
+      }
+      diagnostic.textContent = info.diagnostic || (info.remote_url
+        ? "برای بررسی دسترسی اینترنتی، آدرس HTTPS را با اینترنت موبایل امتحان کنید."
+        : "برای فعال‌کردن HTTPS یا دیدن مراحل تونل SSH، دستور sudo mobocloud remote را اجرا کنید.");
+    } catch (error) {
+      diagnostic.textContent = errorText(error.message);
+    } finally {
+      refresh.disabled = false;
+    }
+  }
+  panel.ontoggle = () => { if (panel.open && !refresh.disabled) load(); };
+  refresh.onclick = load;
 }
 
 function bindTelegram() {

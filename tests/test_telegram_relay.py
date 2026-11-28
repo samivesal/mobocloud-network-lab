@@ -95,11 +95,15 @@ class TelegramRelayTests(unittest.TestCase):
             report = "\n".join(pages)
             for name in report_names:
                 self.assertEqual(report.count(name), 1)
-            self.assertIn("VLESS / WS", report)
+            self.assertNotIn("VLESS / WS", report)
+            self.assertNotIn("VLESS", report)
             self.assertIn("Ping: 30 ms · Download: 12.0 Mbps · Upload: 6.0 Mbps", report)
-            self.assertIn("Ping: timeout · Download: timeout · Upload: timeout", report)
-            self.assertIn("Skipped node\nSkipped", report)
-            self.assertIn("Rejected node\nRejected", report)
+            self.assertIn("Ping: — · Download: — · Upload: —", report)
+            self.assertNotIn("timeout", report)
+            self.assertNotIn("config_disabled_or_missing", report)
+            self.assertNotIn("round #", report)
+            self.assertIn("Skipped node\nNot tested", report)
+            self.assertIn("Rejected node\nUnsupported", report)
             self.assertNotIn("private-subscription", report)
 
     @patch.dict(os.environ, LAB_LIVE="1", LAB_SPEED="1", LAB_SCHEDULE="1", LAB_PAUSE_UTC="",
@@ -263,6 +267,7 @@ class TelegramRelayTests(unittest.TestCase):
                 transport.with_suffix(".pub").write_text("ssh-ed25519 Zml4dHVyZQ== mobocloud-relay")
                 return b""
             self.assertEqual(args[0], "ssh")
+            self.assertGreaterEqual(options["timeout"], 600)
             self.assertNotIn("fixture-admin", " ".join(args))
             self.assertNotIn("fixtureBotToken", " ".join(args))
             self.assertEqual(Path(options["env"]["MOBO_PASSWORD_FILE"]).read_text(), "fixture-admin\n")
@@ -293,11 +298,14 @@ class TelegramRelayTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_remote_setup_restores_previous_files_if_health_check_fails(self):
-        source = """def telegram(token, method, data):
+        # Exercise the real bridge module (including its lazy dependency contract),
+        # replacing only Telegram's external API with a deterministic fixture.
+        source = (Path(telegram_remote.__file__).with_name("telegram_bridge.py").read_text()
+                  + "\n" + """def telegram(token, method, data):
     if method == 'getChat':
         return {'id': 42, 'type': 'private'}
     return {}
-"""
+""")
         config = {"token": "fixture", "chat": 42, "port": 8876, "link_id": "new"}
         data = dict(config=config, source=source, transport_key="ssh-ed25519 Zml4dHVyZQ== mobocloud-relay")
         with tempfile.TemporaryDirectory() as tmp:
@@ -313,6 +321,7 @@ class TelegramRelayTests(unittest.TestCase):
                   patch.object(telegram_remote.os, "geteuid", return_value=0),
                   patch.object(telegram_remote.pwd, "getpwnam", return_value=SimpleNamespace(pw_dir=str(home), pw_shell="/bin/sh")),
                   patch.object(telegram_remote, "managed_directory", side_effect=directory),
+                  patch.object(telegram_remote, "ensure_runtime", return_value=Path("/opt/mobocloud-telegram/venv-crypto-50.0.0/bin/python")),
                   patch.object(telegram_remote, "systemctl") as systemctl,
                   patch.object(telegram_remote, "build_opener") as opener,
                   patch.object(telegram_remote.time, "sleep")):
@@ -329,7 +338,7 @@ class TelegramRelayTests(unittest.TestCase):
                 telegram_remote.install(data)
                 systemctl.assert_called_with("enable", telegram_remote.SERVICE)
                 self.assertEqual(credentials.stat().st_mode & 0o777, 0o600)
-                self.assertIn('restrict,command=', (home / ".ssh" / "authorized_keys").read_text())
+                self.assertIn('restrict,command="/opt/mobocloud-telegram/venv-crypto-50.0.0/bin/python ', (home / ".ssh" / "authorized_keys").read_text())
 
     @patch.dict(os.environ, LAB_LIVE="1", LAB_SPEED="1", LAB_SCHEDULE="1",
                 LAB_CHECK_URL="https://example.org/check", LAB_DOWNLOAD_URL="https://example.org/down")
@@ -390,7 +399,7 @@ class TelegramRelayTests(unittest.TestCase):
                 reports = db.execute("select text from outgoing where id like 'round:%' order by id").fetchall()
                 self.assertEqual(len(reports),2)
                 self.assertIn("Upload: 4.0 Mbps",reports[0]["text"])
-                self.assertIn("Scheduled test in Iran",reports[1]["text"])
+                self.assertIn("Scheduled speed test",reports[1]["text"])
                 self.assertNotIn("private-feed",str([row["text"] for row in reports]))
             with patch("lab.telegram_agent.exchange",side_effect=RelayError("relay_unavailable")):
                 relay.poll()

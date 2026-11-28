@@ -5,12 +5,19 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin
 export PATH
 export LC_ALL=C.UTF-8
 start=0
-case "${1-}" in
-    --start) start=1; shift ;;
-    "") ;;
-    *) echo 'Usage: deployment/install [--start]' >&2; exit 2 ;;
-esac
-[ "$#" -eq 0 ] || { echo 'Usage: deployment/install [--start]' >&2; exit 2; }
+public_ip_setup=0
+for option in "$@"; do
+    case "$option" in
+        --help|-h) echo 'Usage: deployment/install [--start] [--public-ip-setup]'; exit 0 ;;
+        --start) start=1 ;;
+        --public-ip-setup) public_ip_setup=1 ;;
+        *) echo 'Usage: deployment/install [--start] [--public-ip-setup]' >&2; exit 2 ;;
+    esac
+done
+if [ "$public_ip_setup" = 1 ] && { [ "$start" != 1 ] || [ ! -t 0 ]; }; then
+    echo '--public-ip-setup requires --start and an interactive terminal. Alternatively run sudo mobocloud public-ip wizard after installation.' >&2
+    exit 2
+fi
 . /etc/os-release
 [ "$ID" = debian ] && [ "$VERSION_ID" = 13 ] && [ "$(id -u)" = 0 ] || { echo 'Requires root on Debian 13'; exit 1; }
 if [ "$start" = 1 ]; then
@@ -81,7 +88,12 @@ if [ "$start" = 1 ]; then
     systemctl restart mobohub-lab.service
     for retry in 1 2 3 4 5 6 7 8 9 10; do
         if systemctl is-active --quiet mobohub-lab.service && /usr/local/bin/mobocloud health 2>/dev/null; then
-            printf 'Web panel: %s\nTerminal menu: sudo mobocloud\n' "$(/usr/local/bin/mobocloud address)"
+            printf '%s\nTerminal menu: sudo mobocloud\n' "$(/usr/local/bin/mobocloud address)"
+            if [ "$public_ip_setup" = 1 ]; then
+                /usr/local/bin/mobocloud public-ip wizard
+            else
+                echo 'Optional public-IP HTTPS (no domain): sudo mobocloud public-ip wizard'
+            fi
             exit 0
         fi
         sleep 1

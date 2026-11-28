@@ -12,6 +12,8 @@ import re
 import secrets
 import shlex
 import sqlite3
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import subprocess
 import tempfile
 import time
@@ -20,7 +22,10 @@ from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, SecretStr, ValidationError
 
-from .feeds import ACTIVE_ROUND, MAX_PERIOD_HOURS, queue_round, set_relay_schedule
+from .feeds import ACTIVE_ROUND, MAX_PERIOD_HOURS, Plan, queue_round, set_relay_schedule, stop_rounds
+from .subscription import validate_url
+from .uplink import interfaces
+from .result_api import decode_alternate_tests
 
 
 REMOTE_USER = "mobocloud-relay"
@@ -179,7 +184,7 @@ def provision(form):
                                    token=token, chat=form.chat_id, port=form.api_port),
                        source=Path(__file__).with_name("telegram_bridge.py").read_text(),
                        transport_key=transport.with_suffix(".pub").read_text().strip())
-        output = child(command + [server, remote], payload=json.dumps(payload).encode(), timeout=90,
+        output = child(command + [server, remote], payload=json.dumps(payload).encode(), timeout=900,
                        env=env, error="relay_setup_failed")
         output = output.strip()
         if output in SETUP_ERRORS:
@@ -214,57 +219,103 @@ def safe_name(value, fallback="Subscription", limit=80):
     return text.encode("utf-16-le")[:2 * limit].decode("utf-16-le", errors="ignore") or fallback
 
 
-def report_metric(title, value, unit, precision, error=None, samples=None, total=None):
+def report_metric(title, value, unit, precision):
     if value is None:
-        reason = safe_name(error, "", 36).replace("_", " ") if error else ""
-        measured = f"{title}: {reason or 'unavailable'}"
-    else:
-        measured = f"{title}: {value:{precision}} {unit}"
-    return f"{measured} ({samples}/{total})" if samples is not None and total else measured
+        return f"{title}: —"
+    return f"{title}: {value:{precision}} {unit}"
+
+
+TEHRAN = ZoneInfo("Asia/Tehran")
+
+
+def _jalali(gy, gm, gd):
+    g_days = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    j_days = [31, 31, 31, 31, 31, 31, 30, 30, 30, 30, 30, 29]
+    gy2, gm2, gd2 = gy - 1600, gm - 1, gd - 1
+    g_no = 365 * gy2 + (gy2 + 3) // 4 - (gy2 + 99) // 100 + (gy2 + 399) // 400
+    for i in range(gm2):
+        g_no += g_days[i]
+    if gm > 2 and ((gy % 4 == 0 and gy % 100 != 0) or gy % 400 == 0):
+        g_no += 1
+    g_no += gd2
+    j_no = g_no - 79
+    j_np = j_no // 12053
+    j_no %= 12053
+    jy = 979 + 33 * j_np + 4 * (j_no // 1461)
+    j_no %= 1461
+    if j_no >= 366:
+        jy += (j_no - 1) // 365
+        j_no = (j_no - 1) % 365
+    for i in range(11):
+        if j_no < j_days[i]:
+            break
+        j_no -= j_days[i]
+    return jy, i + 1, j_no + 1
+
+
+def tehran_time(unix):
+    if not unix:
+        return ""
+    dt = datetime.fromtimestamp(unix, TEHRAN)
+    jy, jm, jd = _jalali(dt.year, dt.month, dt.day)
+    return f"{jy}/{jm:02d}/{jd:02d} {dt:%H:%M} (Tehran)"
+
+
+def alternate_summary(item):
+    if not item:
+        return None
+    parts = []
+    if item.get("ping_ms") is not None:
+        parts.append(f"ping {item['ping_ms']:.0f} ms")
+    if item.get("download_mbps") is not None:
+        parts.append(f"↓ {item['download_mbps']:.1f}")
+    if item.get("upload_mbps") is not None:
+        parts.append(f"↑ {item['upload_mbps']:.1f}")
+    if not parts:
+        return None
+    name = safe_name(item.get("name"), "Destination", 40)
+    return f"{name}: {' · '.join(parts)}"
 
 
 def report_pages(db, row):
-    observations = db.execute("""select f.label,c.protocol,c.transport,j.state,j.error,
+    observations = db.execute("""select f.label,j.state,j.error,
         json_extract(s.result,'$.ping_ms') ping,
-        json_extract(s.result,'$.ping_error') ping_error,
-        json_extract(s.result,'$.ping_sample_ok') ping_ok,
-        json_extract(s.result,'$.ping_sample_total') ping_total,
         json_extract(s.result,'$.mbps') download, json_extract(s.result,'$.upload.mbps') upload,
-        json_extract(s.result,'$.error') download_error, json_extract(s.result,'$.upload.error') upload_error,
-        json_extract(s.result,'$.sample_ok') download_ok, json_extract(s.result,'$.sample_total') download_total,
-        json_extract(s.result,'$.upload.sample_ok') upload_ok, json_extract(s.result,'$.upload.sample_total') upload_total
+        json_extract(s.result,'$.alternate_tests') alternate_tests
         from feed_jobs f join jobs j on j.id=f.job join configs c on c.id=j.config
         left join samples s on s.job=j.id where f.round=? order by j.id""",
         (row["id"],)).fetchall()
     blocks = []
     for sample in observations:
         label = safe_name(sample["label"], "Configuration", 100)
-        protocol = safe_name(sample["protocol"], "", 32).upper()
-        transport = safe_name(sample["transport"], "", 32).upper()
-        status = (sample["error"] or sample["state"]) if sample["state"] != "done" else sample["error"]
-        metrics = [report_metric("Ping", sample["ping"], "ms", ".0f", sample["ping_error"] or status,
-                                 sample["ping_ok"], sample["ping_total"])]
+        metrics = [report_metric("Ping", sample["ping"], "ms", ".0f")]
         if not row["ping_only"]:
             metrics.extend([
-                report_metric("Download", sample["download"], "Mbps", ".1f", sample["download_error"] or status,
-                              sample["download_ok"], sample["download_total"]),
-                report_metric("Upload", sample["upload"], "Mbps", ".1f", sample["upload_error"] or status,
-                              sample["upload_ok"], sample["upload_total"]),
+                report_metric("Download", sample["download"], "Mbps", ".1f"),
+                report_metric("Upload", sample["upload"], "Mbps", ".1f"),
             ])
-        blocks.append(f"{label} · {protocol} / {transport}\n" + " · ".join(metrics))
-    for item in db.execute("select label,error from feed_skips where round=? order by rowid", (row["id"],)):
+        failed = sample["state"] != "done" or bool(sample["error"])
+        head = f"{'✗' if failed else '✓'} {label}"
+        body_metrics = [f"   {' · '.join(metrics)}"]
+        extras = ([f"   · {summary}"
+                   for summary in (alternate_summary(item)
+                                   for item in decode_alternate_tests(sample["alternate_tests"]))
+                   if summary]
+                  if not row["ping_only"] else [])
+        blocks.append("\n".join([head, *body_metrics, *extras]))
+    for item in db.execute("select label from feed_skips where round=? order by rowid", (row["id"],)):
         label = safe_name(item["label"], "Configuration", 100)
-        reason = safe_name(item["error"], "unavailable", 36).replace("_", " ")
-        blocks.append(f"{label}\nSkipped · {reason}")
+        blocks.append(f"{label}\nNot tested")
     for item in db.execute("select label from feed_rejections where round=? order by position", (row["id"],)):
-        blocks.append(f"{safe_name(item['label'], 'Configuration', 100)}\nRejected · unsupported or restricted configuration")
+        blocks.append(f"{safe_name(item['label'], 'Configuration', 100)}\nUnsupported")
 
     description = "Scheduled" if row["kind"] == "scheduled" else "Manual"
-    mode = "ping test" if row["ping_only"] else "test"
-    lines = [f"Mobocloud · {safe_name(row['name'])} · round #{row['id']}", f"{description} {mode} in Iran",
-             f"{len(observations)} configurations · {row['rejected']} rejected · {row['skipped']} skipped"]
+    mode = "ping" if row["ping_only"] else "speed"
+    lines = [f"Mobocloud · {safe_name(row['name'])}",
+             f"🕐 {tehran_time(row['created'])}", f"{description} {mode} test",
+             f"{len(observations)} configs · {row['rejected']} rejected · {row['skipped']} skipped"]
     if row["error"]:
-        lines.append("Round status: " + safe_name(row["error"], "unavailable"))
+        lines.append("⚠ Some items could not be tested")
     header = "\n".join(lines)
     header_size = len(header.encode("utf-16-le")) // 2
     pages, current, size = [], [], header_size
@@ -358,14 +409,23 @@ class Relay:
             with self.store.db(True) as db:
                 if not db.execute("select 1 from telegram_link where secret=?", (credential,)).fetchone():
                     return
-                feeds = [dict(row, name=safe_name(row["name"])) for row in db.execute("""
-                    select id,name,ping_hours,case when enabled then hours else 0 end speed_hours
-                    from feeds where not deleted order by id limit 150""")]
+                # Explicit public projection: never forward URL, iface or raw errors.
+                feeds = []
+                for row in db.execute(f"""select id,name,enabled,hours,ping_hours,seen,rejected,error,
+                        exists(select 1 from feed_rounds r where r.feed=feeds.id and ({ACTIVE_ROUND})) busy
+                        from feeds where not deleted order by id limit 150"""):
+                    status = ("busy" if row["busy"] else "error" if row["error"] else
+                              "enabled" if row["enabled"] or row["ping_hours"] else "disabled")
+                    feeds.append(dict(id=row["id"], name=safe_name(row["name"]),
+                                      enabled=bool(row["enabled"]), status=status,
+                                      config_count=max(0, row["seen"] - row["rejected"]),
+                                      error="Subscription needs attention." if row["error"] else None,
+                                      ping_hours=row["ping_hours"], speed_hours=row["hours"] if row["enabled"] else 0))
                 pending = pending_reports(db, link, config["since"])
                 acks = [dict(row) for row in db.execute(
                     "select id,reply as text from telegram_commands where link=? and acknowledged=0 order by id limit 25",
                     (link,))]
-            payload = dict(feeds=feeds, reports=[], acks=acks, schedule_version=1)
+            payload = dict(feeds=feeds, reports=[], acks=acks, schedule_version=1, management_version=1)
             size = len(json.dumps(payload))
             for page in pending:
                 report = dict(id=report_key(page["round_id"], page["part"]), text=page["text"])
@@ -390,26 +450,103 @@ class Relay:
                 for command in reply["acknowledged"]:
                     db.execute("update telegram_commands set acknowledged=1 where link=? and id=?",(link,command))
                 for item in reply["commands"][:25]:
-                    self.queue(db,link,item)
+                    self.queue(db,link,item,cipher=self.store.cipher)
         except (ValueError, TypeError, KeyError) as exc:
             error = str(exc) if isinstance(exc, RelayError) else "relay_response_invalid"
             with self.store.db(True) as db:
                 db.execute("update telegram_link set error=? where secret=?",(error,credential))
 
     @staticmethod
-    def queue(db, link, item):
+    def queue(db, link, item, *, cipher=None):
+        """Apply one command atomically with its durable (link, id) reply.
+
+        Management v1: feed_add uses feed=0 and {name,url}; feed_rename,
+        feed_url and feed_enable use an existing feed and {name}, {url},
+        {enabled: bool}; feed_delete accepts absent/null/empty data. Management
+        ignores execution feature flags; existing test/schedule commands do not.
+        The caller must provide a write transaction, and a cipher for URL writes.
+        """
+        # Optional cipher keeps legacy schedule/test callers compatible. Poll supplies
+        # the store cipher; URLs are never persisted in command records or replies.
         command, feed = item["id"], item["feed"]
-        if type(command) is not int or type(feed) is not int or not (0 <= command < 2**52 and 0 < feed < 2**52):
+        operation = item.get("operation", "speed")
+        if type(command) is not int or type(feed) is not int or not (0 <= command < 2**52 and 0 <= feed < 2**52):
+            raise RelayError("relay_response_invalid")
+        if (feed == 0) != (operation == "feed_add"):
             raise RelayError("relay_response_invalid")
         if db.execute("select 1 from telegram_commands where link=? and id=?",(link,command)).fetchone():
             return
-        operation = item.get("operation", "speed")
-        if operation not in ("speed", "ping", "speed_schedule", "ping_schedule"):
+        if operation not in ("speed", "ping", "speed_schedule", "ping_schedule", "feed_add", "feed_rename", "feed_url", "feed_enable", "feed_delete"):
             raise RelayError("relay_response_invalid")
         ping_only = operation.startswith("ping")
         rid = None
         try:
-            if operation.endswith("_schedule"):
+            if operation == "feed_add":
+                data = item.get("data")
+                if not isinstance(data, dict) or set(data) != {"name", "url"}:
+                    raise ValueError("invalid_data")
+                available = {row["name"] for row in interfaces() if row["up"]}
+                saved = db.execute("select iface from feeds where not deleted order by id").fetchall()
+                iface = next((row["iface"] for row in saved if row["iface"] in available),
+                             os.getenv("LAB_INTERFACE", ""))
+                if iface not in available:
+                    raise HTTPException(422, "interface_unavailable")
+                plan = Plan(name=data["name"], url=data["url"], iface=iface, hours=12)
+                validate_url(plan.url).port  # Also reject malformed/out-of-range ports.
+                if cipher is None:
+                    raise ValueError("cipher_required")
+                fid = db.execute("""insert into feeds(name,url,iface,hours,enabled,due)
+                    values(?,?,?,?,0,0)""", (plan.name.strip() or "Subscription",
+                    cipher.encrypt(plan.url.encode()), plan.iface, plan.hours)).lastrowid
+                reply = f"Subscription #{fid} added. Schedules are off."
+            elif operation in ("feed_rename", "feed_url"):
+                current = db.execute("select * from feeds where id=? and not deleted", (feed,)).fetchone()
+                if current is None:
+                    raise HTTPException(404, "missing")
+                key = "name" if operation == "feed_rename" else "url"
+                data = item.get("data")
+                if not isinstance(data, dict) or set(data) != {key}:
+                    raise ValueError("invalid_data")
+                if key == "name":
+                    plan = Plan(name=data[key], url="", iface=current["iface"], hours=12)
+                    db.execute("update feeds set name=? where id=?", (plan.name.strip() or "Subscription", feed))
+                    reply = f"Subscription #{feed} renamed."
+                else:
+                    plan = Plan(url=data[key], iface=current["iface"], hours=12)
+                    validate_url(plan.url).port  # Also reject malformed/out-of-range ports.
+                    if cipher is None:
+                        raise ValueError("cipher_required")
+                    db.execute("update feeds set url=? where id=?", (cipher.encrypt(plan.url.encode()), feed))
+                    reply = f"Subscription #{feed} link updated."
+            elif operation == "feed_delete":
+                if item.get("data") not in (None, {}):
+                    raise ValueError("invalid_data")
+                if not db.execute("""update feeds set deleted=1,enabled=0,ping_hours=0,ping_due=0,url=x''
+                        where id=? and not deleted""", (feed,)).rowcount:
+                    raise HTTPException(404, "missing")
+                stop_rounds(db, feed)
+                reply = f"Subscription #{feed} deleted. Active tests are stopping."
+            elif operation == "feed_enable":
+                current = db.execute("select enabled,hours from feeds where id=? and not deleted", (feed,)).fetchone()
+                if current is None:
+                    raise HTTPException(404, "missing")
+                data = item.get("data")
+                if not isinstance(data, dict) or set(data) != {"enabled"} or type(data["enabled"]) is not bool:
+                    raise ValueError("invalid_data")
+                # enabled is the SPEED scheduler preference, not a global gate.
+                # Disabling clears the independent ping schedule and cancels both
+                # modes. Keep the speed period; re-enable never resurrects ping.
+                # Feature flags still gate execution in feeds.refresh/queue_round.
+                if data["enabled"]:
+                    if not current["enabled"]:
+                        db.execute("update feeds set enabled=1,due=? where id=?",
+                                   (time.time() + 3600 * current["hours"], feed))
+                    reply = f"Subscription #{feed} enabled for speed scheduling. Ping schedule is unchanged."
+                else:
+                    db.execute("update feeds set enabled=0,ping_hours=0,ping_due=0 where id=?", (feed,))
+                    stop_rounds(db, feed)
+                    reply = f"Subscription #{feed} disabled. Speed and Ping schedules are off; active tests are stopping."
+            elif operation.endswith("_schedule"):
                 hours = item.get("hours")
                 if type(hours) is not int or not 0 <= hours <= MAX_PERIOD_HOURS:
                     reply = f"Choose 1 to {MAX_PERIOD_HOURS} hours, or 0 to turn off the schedule."
@@ -430,6 +567,9 @@ class Relay:
                     reply = f"Round #{rid} is already in progress."
         except HTTPException as exc:
             reply = ACK_ERRORS.get(exc.detail, "Mobocloud could not apply this request.")
+        except (ValueError, TypeError):
+            # ValidationError contains user input; never return or log its text.
+            reply = "Mobocloud could not apply this request. Check the submitted values."
         db.execute("insert into telegram_commands(link,id,round_id,reply) values(?,?,?,?)",(link,command,rid,reply))
 
     def loop(self, stop):
