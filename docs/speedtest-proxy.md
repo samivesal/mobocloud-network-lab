@@ -8,12 +8,17 @@ Install the user-local helper:
 sh tools/install-speedtest-proxy.sh
 ```
 
-Run the test through the SOCKS listener:
+Run a quick estimate when you want an answer in a few seconds:
+
+```sh
+mobocloud-speedtest --quick
+```
+
+The quick mode uses one small HTTPS ping, a 4 MB download and a 1 MB upload through the same SOCKS route. It is much faster but less stable than Ookla. The normal command remains the full Ookla test:
 
 ```sh
 mobocloud-speedtest
 ```
-
 The default route is `127.0.0.1:10808`. Use another local SOCKS listener when needed:
 
 ```sh

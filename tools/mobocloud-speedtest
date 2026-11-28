@@ -1,0 +1,44 @@
+#!/bin/sh
+set -eu
+PC=${MOBO_PROXYCHAINS:-$HOME/.local/lib/mobocloud-proxychains/install/bin/proxychains4}
+CFG=${MOBO_PROXYCHAINS_CONFIG:-$HOME/.config/mobocloud/speedtest-proxychains.conf}
+[ -x "$PC" ] || { echo "proxychains4 is not installed: $PC" >&2; exit 1; }
+[ -r "$CFG" ] || { echo "proxychains config is missing: $CFG" >&2; exit 1; }
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy NO_PROXY no_proxy
+if [ "${1-}" = "--quick" ]; then
+  shift
+  [ "$#" -eq 0 ] || { echo 'Usage: mobocloud-speedtest [--quick]' >&2; exit 2; }
+  tmp=$(mktemp)
+  trap 'rm -f "$tmp"' EXIT
+  bytes=${MOBO_QUICK_UPLOAD_BYTES:-1000000}
+  head -c "$bytes" /dev/zero > "$tmp"
+  run_curl() {
+    "$PC" -q -f "$CFG" curl -sS --max-time 10 "$@"
+  }
+  ping=$(run_curl --head https://speed.cloudflare.com/__down?bytes=0 -o /dev/null -w '%{http_code} %{time_total}')
+  down=$(run_curl --output /dev/null https://speed.cloudflare.com/__down?bytes=4000000 -w '%{http_code} %{time_total} %{size_download}')
+  up=$(run_curl --output /dev/null --data-binary "@$tmp" https://speed.cloudflare.com/__up -w '%{http_code} %{time_total}')
+  PING="$ping" DOWN="$down" UP="$up" UP_BYTES="$bytes" python3 - <<'PY'
+import json, os
+
+def parse(value):
+    fields=value.split()
+    return int(fields[0]), float(fields[1]), (float(fields[2]) if len(fields)>2 else None)
+ping_code,ping_s,_=parse(os.environ['PING'])
+down_code,down_s,down_bytes=parse(os.environ['DOWN'])
+up_code,up_s,_=parse(os.environ['UP'])
+up_bytes=int(os.environ['UP_BYTES'])
+def mbps(size, seconds):
+    return round(size * 8 / seconds / 1_000_000, 2) if seconds > 0 else None
+print(json.dumps({
+  'type':'quick-result',
+  'ping_ms':round(ping_s*1000,1) if ping_code == 200 else None,
+  'download_mbps':mbps(down_bytes or 0, down_s) if down_code == 200 else None,
+  'upload_mbps':mbps(up_bytes, up_s) if up_code == 200 else None,
+  'checks': {'ping':ping_code, 'download':down_code, 'upload':up_code},
+  'note':'Quick estimate through the configured local SOCKS route.'
+}, ensure_ascii=False))
+PY
+  exit 0
+fi
+exec "$PC" -q -f "$CFG" speedtest --accept-license --accept-gdpr --progress=no -f json "$@"
